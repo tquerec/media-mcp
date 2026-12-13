@@ -8,7 +8,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..client import ArrClient
-from ._common import READ, WRITE, date_window, gib, pick, register_common, resolve_defaults
+from ._common import (DESTRUCTIVE, READ, WRITE, date_window, gib, pick, register_common, resolve_defaults,
+                      run_command)
 
 API_VERSION = "v3"
 
@@ -24,7 +25,7 @@ def _movie(m: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
-    register_common(server, client, "radarr", {"includeMovie": True})
+    register_common(server, client, "radarr", {"includeMovie": True}, read_only)
 
     @server.tool(name="radarr_lookup_movie", annotations=READ,
                  description="Search for a movie to add (online lookup). Returns tmdbId for radarr_add_movie.")
@@ -79,5 +80,15 @@ def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
     @server.tool(name="radarr_search_movie", annotations=WRITE,
                  description="Trigger Radarr to search indexers for a library movie (by Radarr id).")
     async def search_movie(movie_id: int) -> dict[str, Any]:
-        cmd = await client.post("/command", {"name": "MoviesSearch", "movieIds": [movie_id]})
-        return pick(cmd, "id", "name", "status")
+        return await run_command(client, "MoviesSearch", movieIds=[movie_id])
+
+    @server.tool(name="radarr_delete_movie", annotations=DESTRUCTIVE,
+                 description="Remove a movie from Radarr (by Radarr id). Files on disk are kept unless "
+                             "delete_files=true, which permanently deletes them. "
+                             "add_import_exclusion stops import lists from adding it back.")
+    async def delete_movie(movie_id: int, delete_files: bool = False,
+                           add_import_exclusion: bool = False) -> dict[str, Any]:
+        movie = await client.get(f"/movie/{movie_id}")
+        await client.delete(f"/movie/{movie_id}", deleteFiles=delete_files,
+                            addImportExclusion=add_import_exclusion)
+        return {"deleted": True, "title": movie.get("title"), "files_deleted": delete_files}

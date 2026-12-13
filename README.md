@@ -154,17 +154,23 @@ device, so they can't reach a server that is only on your LAN.
 
 Call `media_services` to see which groups are active.
 
-- **Common to Sonarr/Radarr/Lidarr:** `*_system_status` (version + health), `*_queue`,
-  `*_quality_profiles`, `*_root_folders`
-- **Sonarr:** `sonarr_lookup_series`, `sonarr_list_series`, `sonarr_calendar`, `sonarr_missing`,
-  `sonarr_add_series`✎, `sonarr_search_series`✎
+- **Common to Sonarr/Radarr/Lidarr:** `*_system_status` (version + health checks), `*_queue`,
+  `*_quality_profiles`, `*_root_folders`, `*_queue_remove`🗑
+- **Sonarr:** `sonarr_lookup_series`, `sonarr_list_series`, `sonarr_list_seasons`, `sonarr_list_episodes`,
+  `sonarr_calendar`, `sonarr_missing`, `sonarr_add_series`✎, `sonarr_search_series`✎,
+  `sonarr_search_season`✎, `sonarr_search_episodes`✎, `sonarr_set_season_monitored`✎,
+  `sonarr_set_episodes_monitored`✎, `sonarr_delete_series`🗑
 - **Radarr:** `radarr_lookup_movie`, `radarr_list_movies`, `radarr_calendar`,
-  `radarr_add_movie`✎, `radarr_search_movie`✎
-- **Lidarr:** `lidarr_lookup_artist`, `lidarr_list_artists`, `lidarr_calendar`, `lidarr_missing`,
-  `lidarr_metadata_profiles`, `lidarr_add_artist`✎, `lidarr_search_artist`✎
+  `radarr_add_movie`✎, `radarr_search_movie`✎, `radarr_delete_movie`🗑
+- **Lidarr:** `lidarr_lookup_artist`, `lidarr_list_artists`, `lidarr_list_albums`, `lidarr_list_tracks`,
+  `lidarr_calendar`, `lidarr_missing`, `lidarr_cutoff_unmet`, `lidarr_metadata_profiles`,
+  `lidarr_add_artist`✎, `lidarr_search_artist`✎, `lidarr_search_albums`✎, `lidarr_set_albums_monitored`✎,
+  `lidarr_delete_artist`🗑, `lidarr_delete_album`🗑
 - **SABnzbd:** `sabnzbd_status`, `sabnzbd_history`, `sabnzbd_warnings`, `sabnzbd_pause`✎, `sabnzbd_resume`✎
 
-✎ = changes something; hidden when `MEDIA_MCP_READ_ONLY=true`. Nothing in this server deletes media.
+✎ = changes something; 🗑 = removes something (marked destructive, so clients ask before running it).
+Both are hidden when `MEDIA_MCP_READ_ONLY=true`. The delete tools keep files on disk unless you pass
+`delete_files=true`.
 
 ## Development
 

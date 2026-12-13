@@ -8,7 +8,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..client import ArrClient
-from ._common import READ, WRITE, date_window, gib, pick, register_common, resolve_defaults
+from ._common import (DESTRUCTIVE, READ, WRITE, date_window, gib, pick, register_common, resolve_defaults,
+                      run_command)
 
 API_VERSION = "v3"
 
@@ -27,8 +28,19 @@ def _series(s: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _episode(e: dict[str, Any]) -> dict[str, Any]:
+    out = pick(e, "id", "seasonNumber", "episodeNumber", "title", "airDateUtc", "hasFile", "monitored")
+    if f := e.get("episodeFile"):
+        out["file"] = {k: v for k, v in {
+            "quality": ((f.get("quality") or {}).get("quality") or {}).get("name"),
+            "size_gb": gib(f.get("size")),
+            "path": f.get("relativePath") or f.get("path"),
+        }.items() if v is not None}
+    return out
+
+
 def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
-    register_common(server, client, "sonarr", {"includeSeries": True, "includeEpisode": True})
+    register_common(server, client, "sonarr", {"includeSeries": True, "includeEpisode": True}, read_only)
 
     @server.tool(name="sonarr_lookup_series", annotations=READ,
                  description="Search for a TV series to add (online lookup). Returns tvdbId for sonarr_add_series.")
@@ -66,6 +78,32 @@ def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
             "title": e.get("title"), "air_date_utc": e.get("airDateUtc"),
         } for e in data.get("records", [])]}
 
+    @server.tool(name="sonarr_list_episodes", annotations=READ,
+                 description="List a library series' episodes (by Sonarr series id), optionally one season. "
+                             "Shows episode ids, monitored state and file quality/size.")
+    async def list_episodes(series_id: int, season_number: int | None = None) -> list[dict[str, Any]]:
+        eps = await client.get("/episode", seriesId=series_id, seasonNumber=season_number,
+                               includeEpisodeFile=True)
+        return [_episode(e) for e in sorted(eps or [], key=lambda e: (e.get("seasonNumber", 0),
+                                                                       e.get("episodeNumber", 0)))]
+
+    @server.tool(name="sonarr_list_seasons", annotations=READ,
+                 description="List a library series' seasons (by Sonarr series id) with monitored state "
+                             "and how many episodes are on disk.")
+    async def list_seasons(series_id: int) -> list[dict[str, Any]]:
+        series = await client.get(f"/series/{series_id}")
+        out = []
+        for season in series.get("seasons") or []:
+            stats = season.get("statistics") or {}
+            out.append({k: v for k, v in {
+                "season": season.get("seasonNumber"), "monitored": season.get("monitored"),
+                "episodes_on_disk": stats.get("episodeFileCount"),
+                "episodes_aired": stats.get("episodeCount"),
+                "episodes_total": stats.get("totalEpisodeCount"),
+                "size_gb": gib(stats.get("sizeOnDisk")),
+            }.items() if v is not None})
+        return out
+
     if read_only:
         return
 
@@ -96,5 +134,50 @@ def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
     @server.tool(name="sonarr_search_series", annotations=WRITE,
                  description="Trigger Sonarr to search indexers for missing episodes of a library series (by Sonarr id).")
     async def search_series(series_id: int) -> dict[str, Any]:
-        cmd = await client.post("/command", {"name": "SeriesSearch", "seriesId": series_id})
-        return pick(cmd, "id", "name", "status")
+        return await run_command(client, "SeriesSearch", seriesId=series_id)
+
+    @server.tool(name="sonarr_search_season", annotations=WRITE,
+                 description="Trigger Sonarr to search indexers for one season of a library series "
+                             "(season packs are preferred).")
+    async def search_season(series_id: int, season_number: int) -> dict[str, Any]:
+        return await run_command(client, "SeasonSearch", seriesId=series_id, seasonNumber=season_number)
+
+    @server.tool(name="sonarr_search_episodes", annotations=WRITE,
+                 description="Trigger Sonarr to search indexers for specific episodes "
+                             "(episode ids from sonarr_list_episodes).")
+    async def search_episodes(episode_ids: list[int]) -> dict[str, Any]:
+        if not episode_ids:
+            raise ToolError("Pass at least one episode id")
+        return await run_command(client, "EpisodeSearch", episodeIds=episode_ids)
+
+    @server.tool(name="sonarr_set_season_monitored", annotations=WRITE,
+                 description="Turn monitoring on or off for one season of a library series. "
+                             "Sonarr applies the change to that season's episodes too.")
+    async def set_season_monitored(series_id: int, season_number: int, monitored: bool) -> dict[str, Any]:
+        series = await client.get(f"/series/{series_id}")
+        seasons = series.get("seasons") or []
+        match = [s for s in seasons if s.get("seasonNumber") == season_number]
+        if not match:
+            raise ToolError(f"Series {series_id} has no season {season_number}")
+        match[0]["monitored"] = monitored
+        await client.put(f"/series/{series_id}", series)
+        return {"series": series.get("title"), "season": season_number, "monitored": monitored}
+
+    @server.tool(name="sonarr_set_episodes_monitored", annotations=WRITE,
+                 description="Turn monitoring on or off for specific episodes (ids from sonarr_list_episodes).")
+    async def set_episodes_monitored(episode_ids: list[int], monitored: bool) -> dict[str, Any]:
+        if not episode_ids:
+            raise ToolError("Pass at least one episode id")
+        await client.put("/episode/monitor", {"episodeIds": episode_ids, "monitored": monitored})
+        return {"episode_ids": episode_ids, "monitored": monitored}
+
+    @server.tool(name="sonarr_delete_series", annotations=DESTRUCTIVE,
+                 description="Remove a series from Sonarr (by Sonarr id). Files on disk are kept unless "
+                             "delete_files=true, which permanently deletes them. "
+                             "add_import_exclusion stops import lists from adding it back.")
+    async def delete_series(series_id: int, delete_files: bool = False,
+                            add_import_exclusion: bool = False) -> dict[str, Any]:
+        series = await client.get(f"/series/{series_id}")
+        await client.delete(f"/series/{series_id}", deleteFiles=delete_files,
+                            addImportListExclusion=add_import_exclusion)
+        return {"deleted": True, "title": series.get("title"), "files_deleted": delete_files}
