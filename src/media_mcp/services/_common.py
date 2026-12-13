@@ -13,6 +13,8 @@ from ..client import ArrClient
 
 READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
+DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+                              open_world_hint=False)
 
 
 def gib(size: int | float | None) -> float | None:
@@ -58,18 +60,26 @@ async def resolve_defaults(client: ArrClient, quality_profile_id: int | None,
     return quality_profile_id, root_folder_path
 
 
-def register_common(server: MCPServer, client: ArrClient, prefix: str, queue_params: dict[str, Any]) -> None:
+async def run_command(client: ArrClient, name: str, **body: Any) -> dict[str, Any]:
+    """Start an *arr background command (search, refresh, ...) and summarize it."""
+    cmd = await client.post("/command", {"name": name, **body})
+    return pick(cmd or {}, "id", "name", "status")
+
+
+def register_common(server: MCPServer, client: ArrClient, prefix: str, queue_params: dict[str, Any],
+                    read_only: bool) -> None:
     """Tools every *arr app supports the same way."""
     label = prefix.capitalize()
 
     @server.tool(name=f"{prefix}_system_status", annotations=READ,
-                 description=f"{label} version, uptime info and any health warnings.")
+                 description=f"{label} version, uptime info and health checks (e.g. indexers down, "
+                             "download client unreachable, disk full, import failures).")
     async def system_status() -> dict[str, Any]:
         status = await client.get("/system/status")
         health = await client.get("/health")
         return {
             "status": pick(status, "appName", "version", "startTime", "osName", "branch"),
-            "health": [pick(h, "type", "source", "message") for h in health or []],
+            "health": [pick(h, "type", "source", "message", "wikiUrl") for h in health or []],
         }
 
     @server.tool(name=f"{prefix}_queue", annotations=READ,
@@ -90,3 +100,19 @@ def register_common(server: MCPServer, client: ArrClient, prefix: str, queue_par
     async def root_folders() -> list[dict[str, Any]]:
         return [{"path": f.get("path"), "free_gb": gib(f.get("freeSpace")), "accessible": f.get("accessible")}
                 for f in await client.get("/rootfolder")]
+
+    if read_only:
+        return
+
+    @server.tool(name=f"{prefix}_queue_remove", annotations=DESTRUCTIVE,
+                 description=f"Remove items from the {label} queue by queue id (from {prefix}_queue). "
+                             "By default the download is also removed from the download client. "
+                             "Set blocklist=true to stop that release being grabbed again; "
+                             "a replacement search then starts unless skip_redownload=true.")
+    async def queue_remove(ids: list[int], remove_from_client: bool = True, blocklist: bool = False,
+                           skip_redownload: bool = False) -> dict[str, Any]:
+        if not ids:
+            raise ToolError("Pass at least one queue id")
+        await client.delete("/queue/bulk", json={"ids": ids}, removeFromClient=remove_from_client,
+                            blocklist=blocklist, skipRedownload=skip_redownload)
+        return {"removed": ids, "removed_from_client": remove_from_client, "blocklisted": blocklist}

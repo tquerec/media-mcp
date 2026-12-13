@@ -8,7 +8,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..client import ArrClient
-from ._common import READ, WRITE, date_window, gib, pick, register_common, resolve_defaults
+from ._common import (DESTRUCTIVE, READ, WRITE, date_window, gib, pick, register_common, resolve_defaults,
+                      run_command)
 
 API_VERSION = "v1"
 
@@ -29,12 +30,26 @@ def _artist(a: dict[str, Any]) -> dict[str, Any]:
 
 def _album(al: dict[str, Any]) -> dict[str, Any]:
     out = pick(al, "id", "title", "releaseDate", "albumType", "monitored")
-    out["artist"] = (al.get("artist") or {}).get("artistName")
+    if artist := (al.get("artist") or {}).get("artistName"):
+        out["artist"] = artist
+    stats = al.get("statistics") or {}
+    out.update({k: v for k, v in {
+        "tracks_on_disk": stats.get("trackFileCount"),
+        "tracks_total": stats.get("totalTrackCount"),
+        "size_gb": gib(stats.get("sizeOnDisk")),
+    }.items() if v is not None})
+    return out
+
+
+def _track(t: dict[str, Any]) -> dict[str, Any]:
+    out = pick(t, "id", "mediumNumber", "trackNumber", "title", "hasFile")
+    if t.get("duration"):
+        out["duration"] = f"{t['duration'] // 60000}:{t['duration'] // 1000 % 60:02d}"
     return out
 
 
 def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
-    register_common(server, client, "lidarr", {"includeArtist": True, "includeAlbum": True})
+    register_common(server, client, "lidarr", {"includeArtist": True, "includeAlbum": True}, read_only)
 
     @server.tool(name="lidarr_lookup_artist", annotations=READ,
                  description="Search for an artist to add (online lookup). Returns foreignArtistId "
@@ -67,6 +82,29 @@ def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
                  description="List Lidarr metadata profiles (ids are used when adding artists).")
     async def metadata_profiles() -> list[dict[str, Any]]:
         return [pick(p, "id", "name") for p in await client.get("/metadataprofile")]
+
+    @server.tool(name="lidarr_list_albums", annotations=READ,
+                 description="List a library artist's albums (by Lidarr artist id) with album ids, "
+                             "monitored state and tracks on disk.")
+    async def list_albums(artist_id: int, monitored_only: bool = False) -> list[dict[str, Any]]:
+        albums = await client.get("/album", artistId=artist_id)
+        if monitored_only:
+            albums = [a for a in albums if a.get("monitored")]
+        return [_album(a) for a in sorted(albums or [], key=lambda a: a.get("releaseDate") or "")]
+
+    @server.tool(name="lidarr_list_tracks", annotations=READ,
+                 description="List the tracks of an album (by Lidarr album id) and whether each is on disk.")
+    async def list_tracks(album_id: int) -> list[dict[str, Any]]:
+        tracks = await client.get("/track", albumId=album_id)
+        return [_track(t) for t in sorted(tracks or [], key=lambda t: (t.get("mediumNumber") or 0,
+                                                                        t.get("absoluteTrackNumber") or 0))]
+
+    @server.tool(name="lidarr_cutoff_unmet", annotations=READ,
+                 description="Albums you have whose quality is below the profile's cutoff (upgrade candidates).")
+    async def cutoff_unmet(page_size: int = 50) -> dict[str, Any]:
+        data = await client.get("/wanted/cutoff", pageSize=page_size, includeArtist=True,
+                                sortKey="releaseDate", sortDirection="descending")
+        return {"total": data.get("totalRecords"), "albums": [_album(a) for a in data.get("records", [])]}
 
     if read_only:
         return
@@ -104,5 +142,43 @@ def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
     @server.tool(name="lidarr_search_artist", annotations=WRITE,
                  description="Trigger Lidarr to search indexers for missing albums of a library artist (by Lidarr id).")
     async def search_artist(artist_id: int) -> dict[str, Any]:
-        cmd = await client.post("/command", {"name": "ArtistSearch", "artistId": artist_id})
-        return pick(cmd, "id", "name", "status")
+        return await run_command(client, "ArtistSearch", artistId=artist_id)
+
+    @server.tool(name="lidarr_search_albums", annotations=WRITE,
+                 description="Trigger Lidarr to search indexers for specific albums "
+                             "(album ids from lidarr_list_albums).")
+    async def search_albums(album_ids: list[int]) -> dict[str, Any]:
+        if not album_ids:
+            raise ToolError("Pass at least one album id")
+        return await run_command(client, "AlbumSearch", albumIds=album_ids)
+
+    @server.tool(name="lidarr_set_albums_monitored", annotations=WRITE,
+                 description="Turn monitoring on or off for specific albums (ids from lidarr_list_albums). "
+                             "Only monitored albums are searched for and downloaded.")
+    async def set_albums_monitored(album_ids: list[int], monitored: bool) -> dict[str, Any]:
+        if not album_ids:
+            raise ToolError("Pass at least one album id")
+        await client.put("/album/monitor", {"albumIds": album_ids, "monitored": monitored})
+        return {"album_ids": album_ids, "monitored": monitored}
+
+    @server.tool(name="lidarr_delete_artist", annotations=DESTRUCTIVE,
+                 description="Remove an artist from Lidarr (by Lidarr id). Files on disk are kept unless "
+                             "delete_files=true, which permanently deletes them. "
+                             "add_import_exclusion stops import lists from adding it back.")
+    async def delete_artist(artist_id: int, delete_files: bool = False,
+                            add_import_exclusion: bool = False) -> dict[str, Any]:
+        artist = await client.get(f"/artist/{artist_id}")
+        await client.delete(f"/artist/{artist_id}", deleteFiles=delete_files,
+                            addImportListExclusion=add_import_exclusion)
+        return {"deleted": True, "artist": artist.get("artistName"), "files_deleted": delete_files}
+
+    @server.tool(name="lidarr_delete_album", annotations=DESTRUCTIVE,
+                 description="Remove one album from Lidarr (by Lidarr album id); the artist stays. Files are "
+                             "kept unless delete_files=true. add_import_exclusion stops it being re-added. "
+                             "To just stop downloading an album, unmonitor it instead.")
+    async def delete_album(album_id: int, delete_files: bool = False,
+                           add_import_exclusion: bool = False) -> dict[str, Any]:
+        album = await client.get(f"/album/{album_id}")
+        await client.delete(f"/album/{album_id}", deleteFiles=delete_files,
+                            addImportListExclusion=add_import_exclusion)
+        return {"deleted": True, "album": album.get("title"), "files_deleted": delete_files}

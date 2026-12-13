@@ -57,6 +57,13 @@ class ArrClient:
     async def post(self, path: str, json: Any) -> Any:
         return await self.request("POST", path, json=json)
 
+    async def put(self, path: str, json: Any) -> Any:
+        return await self.request("PUT", path, json=json)
+
+    async def delete(self, path: str, json: Any = None, **params: Any) -> Any:
+        clean = {k: v for k, v in params.items() if v is not None}
+        return await self.request("DELETE", path, params=clean, json=json)
+
     async def aclose(self) -> None:
         await self._client.aclose()
 
