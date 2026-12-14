@@ -8,10 +8,19 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..client import ArrClient
-from ._common import (DESTRUCTIVE, READ, WRITE, date_window, gib, pick, register_common, resolve_defaults,
-                      run_command)
+from ._common import (DESTRUCTIVE, READ, WRITE, ArrSpec, TagsMode, bulk_edit, date_window, gib, pick,
+                      media_file, register_common, resolve_defaults, run_command, summarize_releases)
 
 API_VERSION = "v3"
+
+SPEC = ArrSpec(
+    prefix="sonarr", noun="series", id_param="seriesId", title_key="title",
+    include={"includeSeries": True, "includeEpisode": True}, history_path="/history/series",
+    refresh=lambda i: ("RefreshSeries", {} if i is None else {"seriesIds": [i]}),
+    rescan=lambda i: ("RescanSeries", {} if i is None else {"seriesId": i}),
+    missing_command="MissingEpisodeSearch", cutoff_command="CutoffUnmetEpisodeSearch",
+    file_id_key="episodeFileId",
+)
 
 
 def _series(s: dict[str, Any]) -> dict[str, Any]:
@@ -40,7 +49,7 @@ def _episode(e: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
-    register_common(server, client, "sonarr", {"includeSeries": True, "includeEpisode": True}, read_only)
+    register_common(server, client, SPEC, read_only)
 
     @server.tool(name="sonarr_lookup_series", annotations=READ,
                  description="Search for a TV series to add (online lookup). Returns tvdbId for sonarr_add_series.")
@@ -104,8 +113,63 @@ def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
             }.items() if v is not None})
         return out
 
+    @server.tool(name="sonarr_cutoff_unmet", annotations=READ,
+                 description="Episodes you have whose quality is below the profile's cutoff (upgrade candidates).")
+    async def cutoff_unmet(page_size: int = 50) -> dict[str, Any]:
+        data = await client.get("/wanted/cutoff", pageSize=page_size, includeSeries=True, includeEpisodeFile=True,
+                                sortKey="airDateUtc", sortDirection="descending")
+        return {"total": data.get("totalRecords"), "episodes": [{
+            "series": (e.get("series") or {}).get("title"), **_episode(e),
+        } for e in data.get("records", [])]}
+
+    @server.tool(name="sonarr_episode_files", annotations=READ,
+                 description="Details of a library series' files on disk (by Sonarr series id): path, size, "
+                             "quality, languages, codecs, resolution and whether each is below the cutoff.")
+    async def episode_files(series_id: int, season_number: int | None = None) -> list[dict[str, Any]]:
+        files = await client.get("/episodefile", seriesId=series_id) or []
+        if season_number is not None:
+            files = [f for f in files if f.get("seasonNumber") == season_number]
+        return [media_file(f) for f in sorted(files, key=lambda f: f.get("relativePath") or "")]
+
+    @server.tool(name="sonarr_releases", annotations=READ,
+                 description="Manual search: ask the indexers for releases of one episode (episode_id) or a "
+                             "whole season (series_id + season_number). Shows quality, size, age, seeders and "
+                             "why Sonarr would reject each. Grab one with sonarr_grab_release. Can take a minute.")
+    async def releases(episode_id: int | None = None, series_id: int | None = None,
+                       season_number: int | None = None, approved_only: bool = False,
+                       limit: int = 25) -> dict[str, Any]:
+        if episode_id is None and (series_id is None or season_number is None):
+            raise ToolError("Pass episode_id, or series_id and season_number")
+        if episode_id is not None:
+            found = await client.get("/release", episodeId=episode_id)
+        else:
+            found = await client.get("/release", seriesId=series_id, seasonNumber=season_number)
+        return summarize_releases(found, limit, approved_only)
+
     if read_only:
         return
+
+    @server.tool(name="sonarr_edit_series", annotations=WRITE,
+                 description="Change settings of one or more library series (Sonarr ids): monitored, quality "
+                             "profile, series type, season folders, tags, or root folder. Changing the root "
+                             "folder moves the files there unless move_files=false. Tag ids from sonarr_tags; "
+                             "tags_mode add/remove/replace.")
+    async def edit_series(
+        series_ids: list[int],
+        monitored: bool | None = None,
+        quality_profile_id: int | None = None,
+        root_folder_path: str | None = None,
+        move_files: bool = True,
+        series_type: Literal["standard", "daily", "anime"] | None = None,
+        season_folder: bool | None = None,
+        tag_ids: list[int] | None = None,
+        tags_mode: TagsMode = "add",
+    ) -> list[dict[str, Any]]:
+        updated = await bulk_edit(client, SPEC, series_ids, monitored=monitored,
+                                  quality_profile_id=quality_profile_id, root_folder_path=root_folder_path,
+                                  move_files=move_files, tag_ids=tag_ids, tags_mode=tags_mode,
+                                  seriesType=series_type, seasonFolder=season_folder)
+        return [{**_series(s), **pick(s, "qualityProfileId", "seriesType", "tags")} for s in updated]
 
     @server.tool(name="sonarr_add_series", annotations=WRITE,
                  description="Add a series to Sonarr by tvdbId (from sonarr_lookup_series). "
