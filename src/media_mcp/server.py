@@ -19,6 +19,8 @@ Tools for a home media stack. Tool names are prefixed by service:
 sonarr_* (TV), radarr_* (movies), lidarr_* (music), sabnzbd_* (download client).
 Only configured services are available; call media_services to see which.
 To add media, look it up first (e.g. sonarr_lookup_series) and pass the returned id to the add tool.
+To pick a specific release, list them with *_releases and pass guid + indexerId to *_grab_release.
+Background actions (searches, refreshes, renames) return a command id; check progress with *_commands.
 """
 
 ARR_MODULES = {"sonarr": sonarr, "radarr": radarr, "lidarr": lidarr}

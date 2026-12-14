@@ -8,10 +8,19 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..client import ArrClient
-from ._common import (DESTRUCTIVE, READ, WRITE, date_window, gib, pick, register_common, resolve_defaults,
-                      run_command)
+from ._common import (DESTRUCTIVE, READ, WRITE, ArrSpec, TagsMode, bulk_edit, date_window, gib, pick,
+                      register_common, resolve_defaults, run_command, summarize_releases)
 
 API_VERSION = "v1"
+
+SPEC = ArrSpec(
+    prefix="lidarr", noun="artist", id_param="artistId", title_key="artistName",
+    include={"includeArtist": True, "includeAlbum": True}, history_path="/history/artist",
+    refresh=lambda i: ("RefreshArtist", {} if i is None else {"artistIds": [i]}),
+    rescan=None,
+    missing_command="MissingAlbumSearch", cutoff_command="CutoffUnmetAlbumSearch",
+    file_id_key="trackFileId",
+)
 
 
 def _artist(a: dict[str, Any]) -> dict[str, Any]:
@@ -49,7 +58,7 @@ def _track(t: dict[str, Any]) -> dict[str, Any]:
 
 
 def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
-    register_common(server, client, "lidarr", {"includeArtist": True, "includeAlbum": True}, read_only)
+    register_common(server, client, SPEC, read_only)
 
     @server.tool(name="lidarr_lookup_artist", annotations=READ,
                  description="Search for an artist to add (online lookup). Returns foreignArtistId "
@@ -106,8 +115,36 @@ def register(server: MCPServer, client: ArrClient, read_only: bool) -> None:
                                 sortKey="releaseDate", sortDirection="descending")
         return {"total": data.get("totalRecords"), "albums": [_album(a) for a in data.get("records", [])]}
 
+    @server.tool(name="lidarr_releases", annotations=READ,
+                 description="Manual search: ask the indexers for releases of one album (album_id from "
+                             "lidarr_list_albums). Shows quality, size, age, seeders and why Lidarr would reject "
+                             "each. Grab one with lidarr_grab_release. Can take a minute.")
+    async def releases(album_id: int, approved_only: bool = False, limit: int = 25) -> dict[str, Any]:
+        return summarize_releases(await client.get("/release", albumId=album_id), limit, approved_only)
+
     if read_only:
         return
+
+    @server.tool(name="lidarr_edit_artist", annotations=WRITE,
+                 description="Change settings of one or more library artists (Lidarr ids): monitored, quality "
+                             "or metadata profile, tags, or root folder. Changing the root folder moves the "
+                             "files there unless move_files=false. Tag ids from lidarr_tags; "
+                             "tags_mode add/remove/replace.")
+    async def edit_artist(
+        artist_ids: list[int],
+        monitored: bool | None = None,
+        quality_profile_id: int | None = None,
+        metadata_profile_id: int | None = None,
+        root_folder_path: str | None = None,
+        move_files: bool = True,
+        tag_ids: list[int] | None = None,
+        tags_mode: TagsMode = "add",
+    ) -> list[dict[str, Any]]:
+        updated = await bulk_edit(client, SPEC, artist_ids, monitored=monitored,
+                                  quality_profile_id=quality_profile_id, root_folder_path=root_folder_path,
+                                  move_files=move_files, tag_ids=tag_ids, tags_mode=tags_mode,
+                                  metadataProfileId=metadata_profile_id)
+        return [{**_artist(a), **pick(a, "qualityProfileId", "metadataProfileId", "tags")} for a in updated]
 
     @server.tool(name="lidarr_add_artist", annotations=WRITE,
                  description="Add an artist to Lidarr by foreignArtistId (from lidarr_lookup_artist). "
